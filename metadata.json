@@ -1,0 +1,6 @@
+{
+  "name": "Friday Hexapod Lab",
+  "description": "3D-симулятор походки, инверсной кинематики и крутящего момента сервоприводов гексапода FridayRaspberry.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
