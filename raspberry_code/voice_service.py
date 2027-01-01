@@ -5,7 +5,10 @@ import base64
 import time
 import threading
 import subprocess
-import audioop
+try:
+    import audioop
+except ImportError:
+    audioop = None
 import json
 import re
 from datetime import datetime
@@ -85,10 +88,18 @@ class VoiceService:
         if time.time() < self.ignore_commands_until:
             return (None, pyaudio.paContinue)
 
-        # Ресемплинг в 16000 Hz
+        # Ресемплинг в 16000 Hz (совместимо с Python 3.13+, где удалён audioop)
         if self.sample_rate != 16000:
             try:
-                in_data, self.resample_state = audioop.ratecv(in_data, 2, 1, self.sample_rate, 16000, self.resample_state)
+                if audioop is not None:
+                    in_data, self.resample_state = audioop.ratecv(in_data, 2, 1, self.sample_rate, 16000, self.resample_state)
+                else:
+                    samples = np.frombuffer(in_data, dtype=np.int16).astype(np.float32)
+                    if len(samples) > 0:
+                        out_len = max(1, int(round(len(samples) * 16000.0 / float(self.sample_rate))))
+                        x_old = np.linspace(0.0, 1.0, num=len(samples), endpoint=False)
+                        x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=False)
+                        in_data = np.clip(np.interp(x_new, x_old, samples), -32768, 32767).astype(np.int16).tobytes()
             except Exception:
                 return (None, pyaudio.paContinue)
 
@@ -195,7 +206,11 @@ class VoiceService:
             if self.volume <= 0.001:
                 return  # Полная тишина при 0%
             if self.volume < 0.999:
-                pcm_data = audioop.mul(pcm_data, 2, self.volume)
+                if audioop is not None:
+                    pcm_data = audioop.mul(pcm_data, 2, self.volume)
+                else:
+                    pcm_samples = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32)
+                    pcm_data = np.clip(pcm_samples * self.volume, -32768, 32767).astype(np.int16).tobytes()
             self.audio_out.write(pcm_data)
         except Exception as e:
             print(f"Ошибка вывода звука: {e}")

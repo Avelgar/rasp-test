@@ -19,6 +19,24 @@ except ImportError:
 
 
 # =========================================================================
+# ПОЛНАЯ КАРТА 18 СЕРВОПРИВОДОВ ГЕКСАПОДА (2x PCA9685: 0x40 и 0x60)
+# =========================================================================
+# Каналы 0, 4, 12 -> coxa  | Каналы 1, 5, 13 -> femur | Каналы 2, 6, 14 -> foot
+HEXAPOD_SERVO_MAP = {
+    0x40: {
+        "group_1": {"coxa": 0, "femur": 1, "foot": 2},
+        "group_2": {"coxa": 4, "femur": 5, "foot": 6},
+        "group_3": {"coxa": 12, "femur": 13, "foot": 14},
+    },
+    0x60: {
+        "group_4": {"coxa": 0, "femur": 1, "foot": 2},
+        "group_5": {"coxa": 4, "femur": 5, "foot": 6},
+        "group_6": {"coxa": 12, "femur": 13, "foot": 14},
+    },
+}
+
+
+# =========================================================================
 # КОНФИГУРАЦИЯ БЕЗОПАСНОГО ТЕСТА ОДНОЙ ЛАПЫ (PCA9685)
 # =========================================================================
 # На выбранной плате PCA9685 подключены 3 сервопривода одной ноги:
@@ -45,23 +63,27 @@ LEG_ANGLE_LIMITS = [
     (40, 140),  # ch 2: tibia / foot
 ]
 
-# Скорость плавного хода серв (без резких бросков тока)
-SMOOTH_STEP_DEG = 2
-SMOOTH_DELAY_SEC = 0.015
+# Скорость плавного хода серв (быстрый отклик без рывков; MG90S ~0.10с / 60°)
+SMOOTH_STEP_DEG = 4
+SMOOTH_DELAY_SEC = 0.008
 
 
 # =========================================================================
-# КОНТРОЛЛЕР НОГИ / СЕРВОПРИВОДОВ (2x PCA9685: 0x40 и 0x60)
+# КОНТРОЛЛЕР ВСЕХ 18 СЕРВОПРИВОДОВ (2x PCA9685: 0x40 и 0x60)
 # =========================================================================
 class RobotController:
     def __init__(self):
         self.available = False
         self.lock = threading.Lock()
         self._motion_lock = threading.Lock()
-        self.pca1 = None
-        self.pca2 = None
-        self.leg_servos = []  # [(kit, channel), ...] для 3 серв ноги на 0x60
-        self.servos = []      # Совместимость со списком активных серв
+        self.pca1 = None      # 0x40
+        self.pca2 = None      # 0x60
+        self.boards = {}      # {0x40: ServoKit, 0x60: ServoKit}
+        self.all_legs = []    # [[(kit, coxa_ch), (kit, femur_ch), (kit, foot_ch)], ...] для 6 ног
+        self.leg_servos = []  # [(kit, channel), ...] первая нога (0x40 ch 0,1,2) для ручного теста
+        self.servos = []      # Все 18 (kit, channel)
+        self.leg_angles = []  # [[45, 90, 90], ...] текущие углы каждой ноги
+        self.leg_float_angles = []
         self.current_angles = list(LEG_INIT_ANGLES)
         self._float_angles = [float(a) for a in LEG_INIT_ANGLES]
         self._stop_motion_flag = False
@@ -70,35 +92,38 @@ class RobotController:
             print("⚠️ Библиотека adafruit_servokit не установлена. Моторы отключены.")
             return
 
-        print("🤖 Инициализация плат PCA9685 (режим безопасного теста 1 ноги)...")
+        print("🤖 Инициализация 2x PCA9685 (выравнивание всех 18 сервоприводов при старте)...")
 
-        # Вторая/свободная плата PCA9685 — инициализируем тихо без дёргания каналов
-        other_addr = 0x60 if LEG_PCA_ADDRESS == 0x40 else 0x40
-        try:
-            self.pca1 = ServoKit(channels=16, address=other_addr)
-            print(f"✅ Плата {hex(other_addr)} обнаружена (каналы в режиме ожидания).")
-        except Exception as e:
-            print(f"ℹ️ Плата {hex(other_addr)} не отвечает ({e}) — работаем только с {hex(LEG_PCA_ADDRESS)}.")
+        for addr in (0x40, 0x60):
+            try:
+                kit = ServoKit(channels=16, address=addr)
+                self.boards[addr] = kit
+                if addr == 0x40:
+                    self.pca1 = kit
+                else:
+                    self.pca2 = kit
 
-        # Плата PCA9685 ноги — сюда подключены 3 сервопривода ноги
-        try:
-            self.pca2 = ServoKit(channels=16, address=LEG_PCA_ADDRESS)
-            for idx, ch in enumerate(LEG_CHANNELS):
-                self.pca2.servo[ch].set_pulse_width_range(500, 2500)
-                self.leg_servos.append((self.pca2, ch))
-                self.servos.append((self.pca2, ch))
-            print(
-                f"✅ Плата {hex(LEG_PCA_ADDRESS)} подключена: "
-                f"активны каналы {LEG_CHANNELS} (coxa, femur, tibia)."
-            )
-        except Exception as e:
-            print(f"❌ Ошибка подключения второй платы PCA9685 ({hex(LEG_PCA_ADDRESS)}): {e}")
+                for group_name, mapping in HEXAPOD_SERVO_MAP[addr].items():
+                    channels = (mapping["coxa"], mapping["femur"], mapping["foot"])
+                    leg_triplet = []
+                    for ch in channels:
+                        kit.servo[ch].set_pulse_width_range(500, 2500)
+                        leg_triplet.append((kit, ch))
+                        self.servos.append((kit, ch))
+                    self.all_legs.append(leg_triplet)
+                    self.leg_angles.append(list(LEG_INIT_ANGLES))
+                    self.leg_float_angles.append([float(a) for a in LEG_INIT_ANGLES])
 
-        if self.leg_servos:
+                print(f"✅ Плата {hex(addr)} подключена (9 каналов: 0,1,2 | 4,5,6 | 12,13,14).")
+            except Exception as e:
+                print(f"❌ Ошибка подключения платы PCA9685 ({hex(addr)}): {e}")
+
+        if self.all_legs:
+            self.leg_servos = self.all_legs[0]
             self.available = True
             self._init_safe_startup_pose()
         else:
-            print("❌ Сервы ноги на второй плате не обнаружены. Проверьте I2C и питание.")
+            print("❌ Платы PCA9685 не обнаружены. Проверьте I2C и питание.")
 
     @staticmethod
     def clamp_joint(joint_idx, angle):
@@ -106,59 +131,70 @@ class RobotController:
         lo, hi = LEG_ANGLE_LIMITS[joint_idx]
         return max(lo, min(hi, int(round(angle))))
 
-    def _write_joint(self, joint_idx, angle, update_float=True):
-        if not self.available or joint_idx < 0 or joint_idx >= len(self.leg_servos):
+    def _write_leg_joint(self, leg_idx, joint_idx, angle, update_float=True):
+        if not self.available or leg_idx < 0 or leg_idx >= len(self.all_legs):
+            return
+        if joint_idx < 0 or joint_idx >= 3:
             return
         safe_ang = self.clamp_joint(joint_idx, angle)
-        kit, ch = self.leg_servos[joint_idx]
+        kit, ch = self.all_legs[leg_idx][joint_idx]
         try:
             kit.servo[ch].angle = safe_ang
-            self.current_angles[joint_idx] = safe_ang
-            if update_float:
-                self._float_angles[joint_idx] = float(safe_ang)
+            self.leg_angles[leg_idx][joint_idx] = safe_ang
+            if update_float and leg_idx < len(self.leg_float_angles):
+                self.leg_float_angles[leg_idx][joint_idx] = float(safe_ang)
+            if leg_idx == 0:
+                self.current_angles[joint_idx] = safe_ang
+                if update_float:
+                    self._float_angles[joint_idx] = float(safe_ang)
         except Exception as e:
-            print(f"⚠️ Ошибка записи на серв #{joint_idx} (ch={ch}): {e}")
+            print(f"⚠️ Ошибка записи на ногу #{leg_idx}, сустав #{joint_idx} (ch={ch}): {e}")
+
+    def _write_joint(self, joint_idx, angle, update_float=True):
+        self._write_leg_joint(0, joint_idx, angle, update_float=update_float)
 
     def _init_safe_startup_pose(self):
-        """Безопасная постановка 3 серв при старте Raspberry Pi (без опасного startup_dance)"""
+        """Плавное поочерёдное выравнивание всех 18 серв при включении Raspberry Pi"""
         with self.lock:
-            for idx, init_ang in enumerate(LEG_INIT_ANGLES):
-                self._write_joint(idx, init_ang)
+            for leg_idx in range(len(self.all_legs)):
+                for joint_idx, init_ang in enumerate(LEG_INIT_ANGLES):
+                    self._write_leg_joint(leg_idx, joint_idx, init_ang)
+                    time.sleep(0.06)  # Разносим пусковые токи, чтобы не проседал DC-DC
         print(
-            f"🦾 Стартовая поза ноги: coxa={self.current_angles[0]}°, "
-            f"femur={self.current_angles[1]}°, tibia={self.current_angles[2]}° "
-            f"(лимиты: {LEG_ANGLE_LIMITS})"
+            f"🦾 Все {len(self.servos)} серв выровнены при старте: "
+            f"coxa={LEG_INIT_ANGLES[0]}°, femur={LEG_INIT_ANGLES[1]}°, foot={LEG_INIT_ANGLES[2]}° "
+            "(удерживаются, можно крепить пластик; [Y] на геймпаде снимет ШИМ)."
         )
 
     def stop(self, release=True):
-        """Экстренная остановка движения; при release=True снимает ШИМ, чтобы сервы не грелись"""
+        """Экстренная остановка движения; при release=True снимает ШИМ со всех 18 серв"""
         self._stop_motion_flag = True
         if release:
             self.release_servos()
         print("🛑 Экстренный СТОП движения.")
 
     def release_servos(self):
-        """Снимает удерживающий ШИМ-сигнал с серв (убирает жужжание и нагрев)"""
+        """Снимает удерживающий ШИМ-сигнал со всех 18 серв (убирает жужжание и нагрев)"""
         if not self.available:
             return
         with self.lock:
-            for idx, (kit, ch) in enumerate(self.leg_servos):
+            for kit, ch in self.servos:
                 try:
                     kit.servo[ch].angle = None
                 except Exception:
                     pass
-        print("🔌 ШИМ снят: сервы расслаблены и не греются.")
+        print(f"🔌 ШИМ снят со всех {len(self.servos)} серв: моторы расслаблены и не греются.")
 
     def set_servo_angle(self, index, angle):
-        """Безопасная установка угла для конкретного сустава ноги (0=coxa, 1=femur, 2=tibia)"""
-        if not self.available or index < 0 or index >= len(self.leg_servos):
+        """Безопасная установка угла для конкретного сустава 1-й ноги (0=coxa, 1=femur, 2=foot)"""
+        if not self.available or index < 0 or index >= 3:
             return
         with self.lock:
             self._write_joint(index, angle)
 
     def nudge_joint(self, index, delta):
-        """Плавное смещение одного сустава от текущего угла на delta градусов"""
-        if not self.available or index < 0 or index >= len(self.leg_servos):
+        """Плавное смещение одного сустава 1-й ноги от текущего угла на delta градусов"""
+        if not self.available or index < 0 or index >= 3:
             return self.current_angles[0] if self.current_angles else 90
         with self.lock:
             lo, hi = LEG_ANGLE_LIMITS[index]
@@ -167,21 +203,48 @@ class RobotController:
             self._write_joint(index, next_val, update_float=False)
             return self.current_angles[index]
 
-    def set_leg_angles(self, coxa_deg, femur_deg, tibia_deg):
-        """Мгновенная установка безопасных углов всех 3 серв ноги"""
+    def nudge_joint_group(self, joint_idx, delta, leg_idx=None):
+        """Быстрое плавное смещение сустава (0=coxa, 1=femur, 2=foot) для всех 6 ног или 1 выбранной"""
+        if not self.available or joint_idx < 0 or joint_idx >= 3:
+            return []
+        lo, hi = LEG_ANGLE_LIMITS[joint_idx]
+        indices = range(len(self.all_legs)) if leg_idx is None else [leg_idx]
+        with self.lock:
+            for idx in indices:
+                if 0 <= idx < len(self.all_legs):
+                    cur_f = self.leg_float_angles[idx][joint_idx]
+                    next_f = max(float(lo), min(float(hi), cur_f + float(delta)))
+                    self.leg_float_angles[idx][joint_idx] = next_f
+                    self._write_leg_joint(idx, joint_idx, next_f, update_float=False)
+            return [leg[joint_idx] for leg in self.leg_angles]
+
+    def nudge_coxa(self, delta, leg_idx=None):
+        return self.nudge_joint_group(0, delta, leg_idx=leg_idx)
+
+    def nudge_femur(self, delta, leg_idx=None):
+        return self.nudge_joint_group(1, delta, leg_idx=leg_idx)
+
+    def get_coxa_angles(self):
+        return [leg[0] for leg in self.leg_angles]
+
+    def get_femur_angles(self):
+        return [leg[1] for leg in self.leg_angles]
+
+    def set_leg_angles(self, coxa_deg, femur_deg, tibia_deg, leg_idx=0):
+        """Мгновенная установка безопасных углов всех 3 серв указанной ноги"""
         if not self.available:
             return
         with self.lock:
-            self._write_joint(0, coxa_deg)
-            self._write_joint(1, femur_deg)
-            self._write_joint(2, tibia_deg)
+            self._write_leg_joint(leg_idx, 0, coxa_deg)
+            self._write_leg_joint(leg_idx, 1, femur_deg)
+            self._write_leg_joint(leg_idx, 2, tibia_deg)
 
-    def smooth_move_leg(self, target_angles, step=SMOOTH_STEP_DEG, delay=SMOOTH_DELAY_SEC):
-        """Плавная синхронная интерполяция 3 суставов до целевых углов без бросков тока"""
-        if not self.available:
+    def smooth_move_leg(self, target_angles, step=SMOOTH_STEP_DEG, delay=SMOOTH_DELAY_SEC, leg_idx=0):
+        """Плавная синхронная интерполяция 3 суставов указанной ноги до целевых углов"""
+        if not self.available or leg_idx < 0 or leg_idx >= len(self.all_legs):
             return
         targets = [self.clamp_joint(i, target_angles[i]) for i in range(3)]
-        starts = list(self.current_angles[:3])
+        starts = list(self.leg_angles[leg_idx][:3])
         max_delta = max(abs(targets[i] - starts[i]) for i in range(3))
         if max_delta == 0:
             return
@@ -194,30 +257,49 @@ class RobotController:
             with self.lock:
                 for i in range(3):
                     ang = starts[i] + (targets[i] - starts[i]) * t
-                    self._write_joint(i, ang)
+                    self._write_leg_joint(leg_idx, i, ang)
             time.sleep(delay)
 
     def center_all(self):
-        """Плавный возврат ноги в исходную стартовую позу"""
-        if not self.available:
+        """Быстрый синхронный возврат всех 18 серв в исходную стартовую позу [45, 90, 90]"""
+        if not self.available or not self.all_legs:
             return
         if not self._motion_lock.acquire(blocking=False):
             return
         try:
             self._stop_motion_flag = False
-            print(f"⚙️ Плавный возврат ноги в исходное положение {LEG_INIT_ANGLES}...")
-            self.smooth_move_leg(LEG_INIT_ANGLES)
+            print(f"⚙️ Быстрое выравнивание всех {len(self.servos)} серв в {LEG_INIT_ANGLES}...")
+            targets = [self.clamp_joint(j, LEG_INIT_ANGLES[j]) for j in range(3)]
+            starts = [list(leg[:3]) for leg in self.leg_angles]
+            max_delta = max(
+                abs(targets[j] - starts[i][j])
+                for i in range(len(self.all_legs))
+                for j in range(3)
+            )
+            if max_delta == 0:
+                return
+            steps_count = max(1, int((max_delta + SMOOTH_STEP_DEG - 1) // SMOOTH_STEP_DEG))
+            for s in range(1, steps_count + 1):
+                if self._stop_motion_flag:
+                    return
+                t = s / float(steps_count)
+                with self.lock:
+                    for i in range(len(self.all_legs)):
+                        for j in range(3):
+                            ang = starts[i][j] + (targets[j] - starts[i][j]) * t
+                            self._write_leg_joint(i, j, ang)
+                time.sleep(SMOOTH_DELAY_SEC)
         finally:
             self._motion_lock.release()
 
     def set_all_angles(self, angle):
-        """Совместимость: в режиме 1 ноги безопасно сдвигает только femur+tibia в пределах лимитов"""
+        """Совместимость: безопасно сдвигает femur+foot 1-й ноги в пределах лимитов"""
         if not self.available:
             return
         self.set_leg_angles(LEG_INIT_ANGLES[0], angle, angle)
 
     def flex_and_extend_once(self):
-        """Один плавный и безопасный цикл: согнуть ногу и разогнуть обратно в исходную позу"""
+        """Один плавный и безопасный цикл: согнуть 1-ю ногу и разогнуть обратно в исходную позу"""
         if not self.available:
             return
         if not self._motion_lock.acquire(blocking=False):
@@ -244,7 +326,7 @@ class RobotController:
             self._motion_lock.release()
 
     def pull_step_once(self):
-        """Один гребковый шаг одной ногой: поднять -> вынести вперёд -> опустить -> подтянуть корпус"""
+        """Один гребковый шаг 1-й ногой: поднять -> вынести вперёд -> опустить -> подтянуть корпус"""
         if not self.available:
             return
         if not self._motion_lock.acquire(blocking=False):
@@ -266,20 +348,39 @@ class RobotController:
         finally:
             self._motion_lock.release()
 
-    def swing_coxa_once(self, amplitude=20):
-        """Плавное горизонтальное качание ноги (coxa) туда-сюда вокруг стартового угла"""
+    def swing_coxa_once(self, amplitude=15, leg_idx=None):
+        """Плавное горизонтальное качание всех 6 coxa (или выбранной ноги) туда-сюда вокруг 45°"""
         if not self.available:
             return
         if not self._motion_lock.acquire(blocking=False):
             return
         try:
             self._stop_motion_flag = False
-            c0, f0, t0 = LEG_INIT_ANGLES
-            for target_c in (c0 - amplitude, c0 + amplitude, c0):
+            c0 = LEG_INIT_ANGLES[0]
+            indices = list(range(len(self.all_legs))) if leg_idx is None else [leg_idx]
+            waypoints = (
+                self.clamp_joint(0, c0 - amplitude),
+                self.clamp_joint(0, c0 + amplitude),
+                c0,
+            )
+            for target_c in waypoints:
                 if self._stop_motion_flag:
                     break
-                self.smooth_move_leg([target_c, f0, t0], step=2, delay=0.015)
-                time.sleep(0.1)
+                starts = [self.leg_angles[i][0] for i in indices]
+                max_delta = max(abs(target_c - s) for s in starts) if starts else 0
+                if max_delta == 0:
+                    continue
+                steps_count = max(1, int((max_delta + SMOOTH_STEP_DEG - 1) // SMOOTH_STEP_DEG))
+                for s in range(1, steps_count + 1):
+                    if self._stop_motion_flag:
+                        return
+                    t = s / float(steps_count)
+                    with self.lock:
+                        for pos, i in enumerate(indices):
+                            ang = starts[pos] + (target_c - starts[pos]) * t
+                            self._write_leg_joint(i, 0, ang)
+                    time.sleep(SMOOTH_DELAY_SEC)
+                time.sleep(0.12)
         finally:
             self._motion_lock.release()
 
@@ -301,12 +402,11 @@ class RobotController:
 
 
 # =========================================================================
-# КОНТРОЛЛЕР XBOX ДЖОЙСТИКА (БЕЗОПАСНОЕ УПРАВЛЕНИЕ 1 НОГОЙ)
+# КОНТРОЛЛЕР XBOX ДЖОЙСТИКА (УПРАВЛЕНИЕ ВСЕМИ 6 COXA)
 # =========================================================================
 class JoystickController:
     """
-    Автономный контроллер Xbox геймпада для безопасного управления 3 сервами одной ноги.
-    Никаких бросков в 0°/180° — только плавное инкрементальное управление в пределах лимитов.
+    Автономный контроллер Xbox геймпада для плавного управления всеми 6 coxa (или одной по выбору).
     """
     def __init__(self, robot_controller):
         self.robot = robot_controller
@@ -316,6 +416,7 @@ class JoystickController:
         self.last_action_time = 0
         self.last_analog_time = 0
         self.deadzone = 0.25
+        self.selected_leg = None  # None = все 6 coxa сразу, 0..5 = конкретная нога
 
     def start(self):
         if self.running:
@@ -326,6 +427,11 @@ class JoystickController:
 
     def stop(self):
         self.running = False
+
+    def _selected_label(self):
+        if self.selected_leg is None:
+            return "ВСЕ 6 COXA"
+        return f"Нога #{self.selected_leg + 1}"
 
     def _worker(self):
         os.environ.setdefault('SDL_VIDEODRIVER', 'dummy')
@@ -338,7 +444,7 @@ class JoystickController:
             print(f"❌ Ошибка инициализации подсистемы джойстика Pygame: {e}")
             return
 
-        print("🎮 Служба Xbox джойстика активна (безопасный режим 1 ноги).")
+        print("🎮 Служба Xbox джойстика активна (управление всеми 6 coxa).")
         print("🎮 Ожидание подключения USB-приемника / включения геймпада...")
         last_wait_log = 0
 
@@ -378,17 +484,16 @@ class JoystickController:
                         name = self.joystick.get_name()
                         print("\n" + "=" * 56)
                         print(f"🎮 XBOX ДЖОЙСТИК ПОДКЛЮЧЕН: {name}")
-                        print(f"🎮 Безопасное управление ногой (плата {hex(LEG_PCA_ADDRESS)}, ch {LEG_CHANNELS}):")
-                        print("   🕹️ Левый стик (влево/вправо): Серв 0 (coxa)")
-                        print("   🕹️ Левый стик (вверх/вниз):  Серв 1 (femur)")
-                        print("   🕹️ Правый стик (вверх/вниз): Серв 2 (tibia/foot)")
-                        print("   ➕ D-Pad Вверх / Вниз:       Согнуть и разогнуть ногу (1 раз)")
-                        print("   ➕ D-Pad Влево / Вправо:     Поворот coxa (-10° / +10°)")
-                        print("   🟢 A: Вернуться в стартовую позу [45, 90, 90]")
-                        print("   🔴 B: Согнуть и разогнуть ногу (1 раз)")
-                        print("   🔵 X: Показать текущие углы в консоли (для калибровки)")
-                        print("   🟡 Y: Снять питание ШИМ (расслабить сервы)")
-                        print("   🔘 LB / RB: Гребковый шаг / цикл сгибания")
+                        print("🎮 Управление всеми 6 ногами (0x40 и 0x60: ch 0..2, 4..6, 12..14):")
+                        print("   🕹️ Левый стик (влево/вправо): Поворот всех 6 coxa (15°..75°)")
+                        print("   🕹️ Правый стик (вверх/вниз):  Подъём/опускание всех 6 femur (40°..140°)")
+                        print("   ➕ D-Pad Влево / Вправо:     Шаг coxa (-15° / +15°)")
+                        print("   ➕ D-Pad Вверх / Вниз:       Быстро покачать coxa (30° ↔ 60°)")
+                        print("   🔘 LB / RB:                  Выбрать ВСЕ 6 или Ногу #1..#6")
+                        print("   🟢 A: Быстро вернуть все 18 серв в [45, 90, 90]")
+                        print("   🔴 B: Быстро покачать coxa (30° ↔ 60°)")
+                        print("   🔵 X: Показать текущие углы coxa и femur")
+                        print("   🟡 Y: Снять ШИМ со всех 18 серв (расслабить)")
                         print("   🛑 Back / Start: Экстренный СТОП + отключение ШИМ")
                         print("=" * 56 + "\n")
                     except Exception as e:
@@ -398,72 +503,83 @@ class JoystickController:
                         continue
 
                 now = time.time()
+                num_legs = len(self.robot.all_legs)
 
                 # Обработка кнопок и крестовины (D-Pad)
                 for event in pygame.event.get():
                     if event.type == pygame.JOYBUTTONDOWN:
                         btn = event.button
                         if btn == 0:  # A
-                            print("🎮 [A] -> Возврат в исходную позу")
+                            print("🎮 [A] -> Возврат всех 18 серв в исходную позу [45, 90, 90]")
                             threading.Thread(target=self.robot.center_all, daemon=True).start()
                         elif btn == 1:  # B
-                            print("🎮 [B] -> Согнуть и разогнуть ногу (1 раз)")
-                            threading.Thread(target=self.robot.flex_and_extend_once, daemon=True).start()
+                            print(f"🎮 [B] -> Плавное качание coxa ({self._selected_label()})")
+                            threading.Thread(
+                                target=lambda idx=self.selected_leg: self.robot.swing_coxa_once(15, leg_idx=idx),
+                                daemon=True,
+                            ).start()
                         elif btn == 2:  # X
-                            angs = self.robot.current_angles
-                            print(f"📐 [КАЛИБРОВКА] Текущие углы -> LEG_INIT_ANGLES = {angs}")
+                            coxa_angs = self.robot.get_coxa_angles()
+                            femur_angs = self.robot.get_femur_angles()
+                            print(f"📐 [КАЛИБРОВКА] ({self._selected_label()}) coxa={coxa_angs} | femur={femur_angs}")
                         elif btn == 3:  # Y
-                            print("🎮 [Y] -> Расслабить сервы (снять ШИМ)")
+                            print("🎮 [Y] -> Расслабить все 18 серв (снять ШИМ)")
                             self.robot.release_servos()
                         elif btn == 4:  # LB
-                            print("🎮 [LB] -> Гребковый шаг 1 раз")
-                            threading.Thread(target=self.robot.pull_step_once, daemon=True).start()
+                            if num_legs > 0:
+                                if self.selected_leg is None:
+                                    self.selected_leg = num_legs - 1
+                                elif self.selected_leg == 0:
+                                    self.selected_leg = None
+                                else:
+                                    self.selected_leg -= 1
+                            print(f"🎯 [LB] Активный выбор: {self._selected_label()}")
                         elif btn == 5:  # RB
-                            print("🎮 [RB] -> Согнуть и разогнуть ногу (1 раз)")
-                            threading.Thread(target=self.robot.flex_and_extend_once, daemon=True).start()
+                            if num_legs > 0:
+                                if self.selected_leg is None:
+                                    self.selected_leg = 0
+                                elif self.selected_leg >= num_legs - 1:
+                                    self.selected_leg = None
+                                else:
+                                    self.selected_leg += 1
+                            print(f"🎯 [RB] Активный выбор: {self._selected_label()}")
                         elif btn in [6, 7]:  # Back / Start
                             print("🎮 [Back/Start] -> Экстренный СТОП и снятие ШИМ")
                             self.robot.stop(release=True)
 
                     elif event.type == pygame.JOYHATMOTION:
                         hat_x, hat_y = event.value
-                        if hat_y != 0 and (now - self.last_action_time > 0.35):
+                        if hat_y != 0 and (now - self.last_action_time > 0.25):
                             self.last_action_time = now
-                            print("🎮 [D-Pad] -> Согнуть и разогнуть ногу (1 раз)")
-                            threading.Thread(target=self.robot.flex_and_extend_once, daemon=True).start()
+                            print(f"🎮 [D-Pad] -> Плавное качание coxa ({self._selected_label()})")
+                            threading.Thread(
+                                target=lambda idx=self.selected_leg: self.robot.swing_coxa_once(15, leg_idx=idx),
+                                daemon=True,
+                            ).start()
                         elif hat_x != 0:
-                            ang = self.robot.nudge_joint(0, hat_x * 10)
-                            print(f"🎮 [D-Pad] coxa -> {ang}°")
+                            angs = self.robot.nudge_coxa(hat_x * 15, leg_idx=self.selected_leg)
+                            print(f"🎮 [D-Pad] coxa ({self._selected_label()}) -> {angs}")
 
-                # Плавное инкрементальное управление стиками (при отпускании стика нога замирает на месте)
+                # Быстрое инкрементальное управление стиками: левый (влево/вправо)=coxa, правый (вверх/вниз)=femur
                 num_axes = self.joystick.get_numaxes()
-                if now - self.last_analog_time > 0.04:
+                if now - self.last_analog_time > 0.025:
                     self.last_analog_time = now
-                    moved = False
-
-                    if num_axes >= 2:
+                    moved_parts = []
+                    if num_axes >= 1:
                         lx = self.joystick.get_axis(0)
-                        ly = self.joystick.get_axis(1)
                         if abs(lx) > self.deadzone:
-                            self.robot.nudge_joint(0, lx * 2.5)
-                            moved = True
-                        if abs(ly) > self.deadzone:
-                            # Вверх на стике (-ly) -> увеличивает угол femur
-                            self.robot.nudge_joint(1, -ly * 2.5)
-                            moved = True
-
+                            c_angs = self.robot.nudge_coxa(lx * 5.5, leg_idx=self.selected_leg)
+                            moved_parts.append(f"coxa={c_angs}")
                     ry_axis = 4 if num_axes >= 5 else (3 if num_axes >= 4 else None)
                     if ry_axis is not None:
                         ry = self.joystick.get_axis(ry_axis)
                         if abs(ry) > self.deadzone:
-                            self.robot.nudge_joint(2, -ry * 2.5)
-                            moved = True
+                            f_angs = self.robot.nudge_femur(-ry * 6.0, leg_idx=self.selected_leg)
+                            moved_parts.append(f"femur={f_angs}")
+                    if moved_parts:
+                        print(f"🕹️ ({self._selected_label()}) " + " | ".join(moved_parts))
 
-                    if moved:
-                        a = self.robot.current_angles
-                        print(f"🕹️ Углы: coxa={a[0]}° | femur={a[1]}° | tibia={a[2]}°")
-
-                time.sleep(0.02)
+                time.sleep(0.012)
 
             except Exception as e:
                 print(f"⚠️ Ошибка в потоке Xbox джойстика: {e}")

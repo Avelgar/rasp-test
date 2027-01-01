@@ -30,3 +30,25 @@
 2. Стиками поставьте `femur` и `tibia` в удобную нейтральную стойку, чтобы ничего не задевало.
 3. Нажмите **`X`** на геймпаде — в консоли выведется строка вроде `LEG_INIT_ANGLES = [45, 108, 72]`.
 4. Впишите эти числа в `LEG_INIT_ANGLES` в начале `peripherals.py` (и при необходимости поправьте знаки в `LEG_FLEX_DELTAS`).
+
+## Этап 1: Проверка всех 18 сервоприводов (`test_all_18_servos.py`)
+Подключены обе платы `0x40` и `0x60` (0-based каналы ServoKit):
+- `0, 4, 12` -> `coxa` (качается безопасно `45° -> 60° -> 30° -> 45°`)
+- `1, 5, 13` -> `femur` (качается `90° -> 105° -> 75° -> 90°`)
+- `2, 6, 14` -> `foot` (качается `90° -> 105° -> 75° -> 90°`)
+
+Запуск в venv от `websocket_client.service`:
+```bash
+sudo systemctl stop websocket_client.service
+PY=$(systemctl cat websocket_client.service | grep -oE '/[^ ]+/bin/python[0-9.]*' | head -n1)
+$PY test_all_18_servos.py
+```
+Для пошаговой проверки с подтверждением по Enter перед каждым сервоприводом (удобно, если часть coxa уже стоит в пластике):
+```bash
+$PY test_all_18_servos.py --step
+```
+После проверки включите сервис обратно:
+```bash
+sudo systemctl start websocket_client.service
+```
+

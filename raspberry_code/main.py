@@ -70,7 +70,7 @@ async def websocket_handler(ws_queue, voice_service, token):
 
 def main():
     print("=" * 50)
-    print("🤖 ПЯТНИЦА PiBot ЗАПУСКАЕТСЯ (ТЕСТ 1 НОГИ + XBOX)...")
+    print("🤖 ПЯТНИЦА PiBot ЗАПУСКАЕТСЯ (ВЫРАВНИВАНИЕ 18 СЕРВ + XBOX)...")
     print("=" * 50)
 
     token = get_token()

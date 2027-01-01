@@ -18,13 +18,13 @@ from peripherals import RobotController, JoystickController
 
 def main():
     print("=" * 60)
-    print("🎮 ТЕСТ И УПРАВЛЕНИЕ 1 НОГОЙ (PCA9685 0x60, ch 0/1/2) С XBOX")
-    print("Режим: 100% Offline (с защитой от сгорания серв)")
+    print("🎮 УПРАВЛЕНИЕ ВСЕМИ 6 COXA (0x40 и 0x60: ch 0, 4, 12) С XBOX")
+    print("Режим: 100% Offline (с защитой 15°..75°)")
     print("=" * 60)
 
     robot = RobotController()
     if not robot.available:
-        print("⚠️ Предупреждение: Вторая плата PCA9685 (0x60) не ответила. Проверьте I2C.")
+        print("⚠️ Предупреждение: Платы PCA9685 (0x40 / 0x60) не ответили. Проверьте I2C.")
 
     joystick = JoystickController(robot)
     joystick.start()
